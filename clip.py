@@ -11,10 +11,11 @@ from encoder import encode
 
 def downloads():
     try:
-        value = subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], text=True).strip()
-        if Path(value).is_absolute():
-            return Path(value)
-    except (OSError, subprocess.SubprocessError):
+        value = subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], text=True, timeout=5).strip()
+        candidate = Path(value)
+        if candidate.is_absolute() and candidate.resolve() != Path.home().resolve():
+            return candidate
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         pass
     return Path.home() / "Downloads"
 

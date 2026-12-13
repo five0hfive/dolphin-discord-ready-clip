@@ -17,10 +17,30 @@ def media_info(path, run):
         raise ValueError("The clip has no supported video stream or duration.") from err
 
 
+def output_name(parent, stem, suffix):
+    """Fit the full name in this filesystem's byte limit."""
+    try:
+        limit = os.pathconf(parent, "PC_NAME_MAX")
+    except (OSError, ValueError):
+        limit = 255
+    if limit <= 0:
+        limit = 255
+    available = limit - len(os.fsencode(suffix))
+    if available < 1:
+        raise OSError("The destination filename limit is too small.")
+    # Truncate at a Python character boundary, including UTF-8/surrogateescape.
+    while stem and len(os.fsencode(stem)) > available:
+        stem = stem[:-1]
+    if not stem or stem + suffix in (".", ".."):
+        stem = "file"[:available]
+    return stem + suffix
+
+
 def keep_original(source, result, destination, stop):
     stem=source.stem[:66].rstrip() or "Clip"
     for i in range(1,1000):
-        name=f"{stem} - Discord"+(f" ({i})" if i>1 else "")+".mp4"
+        suffix = " - Discord" + (f" ({i})" if i > 1 else "") + ".mp4"
+        name = output_name(destination, stem, suffix)
         candidate=destination/name
         stop()
         try:

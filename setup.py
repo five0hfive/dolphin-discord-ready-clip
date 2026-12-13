@@ -9,21 +9,24 @@ import sys
 mode=argparse.ArgumentParser(description=__doc__)
 mode.add_argument("action", choices=["install", "uninstall"])
 action=mode.parse_args().action
-data=Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share").absolute()
+data=Path(os.environ.get("XDG_DATA_HOME", ""))
+if not data.is_absolute():
+    data=Path.home()/".local/share"
 app=data/"dolphin-discord-ready-clip"
 menu=data/"kio/servicemenus/discord-ready-clip.desktop"
 src=Path(__file__).resolve().parent
 
 def esc(p):
     s=str(p)
-    if any(c in s for c in '\n\r'):
-        raise ValueError("Install path must not contain a line break.")
+    if any(ord(c) < 32 for c in s):
+        raise ValueError("Install paths cannot contain control characters.")
     s=s.replace('%','%%').replace('\\','\\\\')
     for ch in ('"', '`', '$'):
         s=s.replace(ch,'\\'+ch)
     return '"'+s.replace('\\','\\\\')+'"'
 
 if action=="install":
+    command = esc(sys.executable) + " " + esc(app/"clip.py") + " %f\n"
     app.mkdir(parents=True,exist_ok=True)
     menu.parent.mkdir(parents=True,exist_ok=True)
     for name in ("clip.py","encoder.py"):
@@ -40,7 +43,7 @@ X-KDE-Priority=TopLevel
 [Desktop Action makeDiscordClip]
 Name=Make Discord-Ready Clip
 Icon=video-x-generic
-Exec="""+esc(sys.executable)+" "+esc(app/"clip.py")+" %f\n")
+Exec=""" + command)
     menu.chmod(0o755)
     print("Installed. Reopen Dolphin, then right-click a local video.")
 else:
