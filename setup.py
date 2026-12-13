@@ -3,8 +3,8 @@
 import argparse
 import os
 from pathlib import Path
-import shutil
 import sys
+import tempfile
 
 mode=argparse.ArgumentParser(description=__doc__)
 mode.add_argument("action", choices=["install", "uninstall"])
@@ -25,13 +25,23 @@ def esc(p):
         s=s.replace(ch,'\\'+ch)
     return '"'+s.replace('\\','\\\\')+'"'
 
+def write_file(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".action-install-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            os.fchmod(file.fileno(), mode)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
 if action=="install":
     command = esc(sys.executable) + " " + esc(app/"clip.py") + " %f\n"
-    app.mkdir(parents=True,exist_ok=True)
-    menu.parent.mkdir(parents=True,exist_ok=True)
-    for name in ("clip.py","encoder.py"):
-        shutil.copyfile(src/name,app/name)
-    menu.write_text("""[Desktop Entry]
+    scripts = {name: (src/name).read_bytes() for name in ("clip.py","encoder.py")}
+    for name, data in scripts.items():
+        write_file(app/name, data, 0o644)
+    write_file(menu, ("""[Desktop Entry]
 Type=Service
 ServiceTypes=KonqPopupMenu/Plugin
 MimeType=video/*;
@@ -43,8 +53,7 @@ X-KDE-Priority=TopLevel
 [Desktop Action makeDiscordClip]
 Name=Make Discord-Ready Clip
 Icon=video-x-generic
-Exec=""" + command)
-    menu.chmod(0o755)
+Exec=""" + command).encode("utf-8"), 0o755)
     print("Installed. Reopen Dolphin, then right-click a local video.")
 else:
     menu.unlink(missing_ok=True)

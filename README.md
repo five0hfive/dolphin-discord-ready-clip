@@ -5,9 +5,9 @@ Adds **Make Discord-Ready Clip** to the right-click menu for one local video. It
 ## Requirements
 
 - Dolphin with KDE Frameworks 5.85 or newer (including KDE Frameworks 6).
-- System Python 3, PyGObject, and GTK 3.
+- System Python 3.8 or newer, PyGObject, and GTK 3.
 - FFmpeg and ffprobe with libx264 and AAC encoding.
-- Optional: `xdg-user-dirs` to locate your Downloads folder.
+- Optional: `xdg-user-dirs` to locate your Downloads folder and `xdg-open` to open the output folder from the completion dialog.
 
 ## Install
 

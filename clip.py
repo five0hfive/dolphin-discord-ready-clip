@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Dolphin's single-file entry point for the local Discord clip encoder."""
 import json
-import os
 from pathlib import Path
 import stat
 import subprocess
@@ -13,7 +12,8 @@ def downloads():
     try:
         value = subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], text=True, timeout=5).strip()
         candidate = Path(value)
-        if candidate.is_absolute() and candidate.resolve() != Path.home().resolve():
+        if (candidate.is_absolute() and candidate.resolve() != Path.home().resolve()
+                and (not candidate.exists() or candidate.is_dir())):
             return candidate
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         pass
@@ -24,7 +24,11 @@ class Cancelled(Exception):
     pass
 
 
-def worker(source, cap):
+def display_text(text):
+    return str(text).encode("utf-8", "replace").decode("utf-8")
+
+
+def worker(source, cap, *, structured=False):
     def interrupted(*_):
         raise Cancelled("Cancelled. The original wasn’t changed.")
     signal.signal(signal.SIGTERM, interrupted)
@@ -43,15 +47,17 @@ def worker(source, cap):
         dest=downloads()
         dest.mkdir(parents=True, exist_ok=True)
         path, size=encode(Path(source), int(cap), dest, run, lambda _: None, lambda: None)
-        print(f"Saved {path.name} ({size / 1_000_000:.2f} MB)")
+        label = f"Saved {display_text(path.name)} ({size / 1_000_000:.2f} MB)"
+        print(json.dumps({"message": label, "folder": str(path.parent)}) if structured else label)
         return 0
     except (Cancelled, OSError, ValueError, subprocess.SubprocessError) as err:
-        print(str(err))
+        label = display_text(err)
+        print(json.dumps({"message": label}) if structured else label)
         return 1
 
 
 def command(source, size):
-    return [sys.executable, str(Path(__file__).resolve()), "--encode", str(source), str(size)]
+    return [sys.executable, str(Path(__file__).resolve()), "--encode-json", str(source), str(size)]
 
 
 def choose(source):
@@ -62,7 +68,7 @@ def choose(source):
     column=dialog.get_content_area()
     column.set_border_width(14)
     column.set_spacing(12)
-    name=Gtk.Label(label=Path(source).name,xalign=0)
+    name=Gtk.Label(label=display_text(Path(source).name),xalign=0)
     name.set_line_wrap(True)
     name.set_max_width_chars(44)
     column.pack_start(name,False,False,0)
@@ -86,14 +92,15 @@ def choose(source):
 
 def message(text):
     box=Gtk.MessageDialog(message_type=Gtk.MessageType.INFO,buttons=Gtk.ButtonsType.OK,
-                          text=text)
+                          text=display_text(text))
     box.run()
     box.destroy()
 
 
 def run_clip(args):
     p=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT,text=True,start_new_session=True)
+                       stderr=subprocess.STDOUT,text=True,errors="replace",start_new_session=True)
+    folder = None
     dialog=Gtk.Dialog(title="Making a Discord-Ready Clip")
     dialog.set_default_size(385,-1)
     cancel=dialog.add_button("Cancel",Gtk.ResponseType.CANCEL)
@@ -117,9 +124,13 @@ def run_clip(args):
             cancel.set_sensitive(False)
             status.set_text("Stopping…")
         elif response==Gtk.ResponseType.APPLY:
-            subprocess.Popen(["dolphin",str(downloads())],
-                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                start_new_session=True)
+            if folder is not None:
+                try:
+                    subprocess.Popen(["xdg-open", folder], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                except OSError:
+                    status.set_text("Couldn’t open the output folder. The clip was saved.")
+                    return
             dialog.destroy()
         else:
             dialog.destroy()
@@ -127,16 +138,26 @@ def run_clip(args):
         respond(dialog,Gtk.ResponseType.CLOSE)
         return True
     def poll():
+        nonlocal folder
         if p.poll() is None:
             return GLib.SOURCE_CONTINUE
         out,_=p.communicate()
-        label=(out.strip().splitlines() or ["Could not make a clip."])[-1]
+        try:
+            result = json.loads(out.strip())
+            label = result["message"]
+            if not isinstance(label, str):
+                raise ValueError("Invalid worker response")
+            path = result.get("folder")
+            if p.returncode == 0 and isinstance(path, str) and Path(path).is_absolute():
+                folder = path
+        except (ValueError, TypeError, KeyError):
+            label = "Could not make a clip."
         status.set_text(label)
         spinner.stop()
         spinner.hide()
         cancel.hide()
         close.show()
-        if p.returncode==0 and label.startswith("Saved "):
+        if folder is not None:
             reveal.show()
         return GLib.SOURCE_REMOVE
     dialog.connect("response",respond)
@@ -149,8 +170,8 @@ def run_clip(args):
 
 if __name__=="__main__":
     args=sys.argv[1:]
-    if len(args)==3 and args[0]=="--encode":
-        raise SystemExit(worker(args[1],args[2]))
+    if len(args)==3 and args[0] in ("--encode", "--encode-json"):
+        raise SystemExit(worker(args[1],args[2],structured=args[0]=="--encode-json"))
     import gi
     gi.require_version("Gtk","3.0")
     from gi.repository import GLib, Gtk

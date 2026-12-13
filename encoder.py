@@ -1,9 +1,11 @@
 import errno, json, math, os, shutil, stat, tempfile
 from pathlib import Path
 
+FORMATS = "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,rm,dv,mxf,gxf,nut,wtv"
+
 def media_info(path, run):
     code, raw=run(["ffprobe","-v","error","-show_streams","-show_format",
-                  "-of","json","-protocol_whitelist","file",str(path)],timeout=30)
+                  "-of","json","-protocol_whitelist","file","-format_whitelist",FORMATS,str(path)],timeout=30)
     if code:
         raise ValueError("This file could not be opened as a local video.")
     try:
@@ -11,9 +13,10 @@ def media_info(path, run):
         video=next(s for s in info["streams"] if s["codec_type"]=="video" and not s.get("disposition",{}).get("attached_pic"))
         audio=next((s for s in info["streams"] if s["codec_type"]=="audio"),None)
         duration=float(video.get("duration") or info["format"]["duration"])
-        assert duration>0 and math.isfinite(duration) and duration<=12*3600
+        if not 0 < duration <= 12 * 3600 or not math.isfinite(duration):
+            raise ValueError("Unsupported duration")
         return video,audio,duration
-    except (ValueError,TypeError,KeyError,StopIteration,AssertionError) as err:
+    except (ValueError,TypeError,KeyError,StopIteration) as err:
         raise ValueError("The clip has no supported video stream or duration.") from err
 
 
@@ -79,8 +82,6 @@ def encode(source, limit_mb, destination, run, state, stop):
         raise ValueError("The selected output folder isn’t available.")
     budget=limit_mb*1_000_000
     v,a,seconds=media_info(source,run)
-    if shutil.disk_usage(destination).free < budget + 8*1024**2:
-        raise OSError("Not enough free space in the selected output folder.")
     state("Preparing Discord copy…")
     with tempfile.TemporaryDirectory(prefix=".discord-clip-",dir=destination) as folder:
         work=Path(folder)
@@ -90,23 +91,30 @@ def encode(source, limit_mb, destination, run, state, stop):
         video_rate=min(max(0,total-audio_rate),8_000_000)
         compatible=(source.suffix.lower()==".mp4" and v.get("codec_name")=="h264" and
                     v.get("pix_fmt")=="yuv420p" and (a is None or a.get("codec_name")=="aac"))
-        if video_rate<30_000 and not (compatible and source.stat().st_size<=budget):
+        source_size = source.stat().st_size
+        remux = compatible and source_size <= budget
+        if video_rate<30_000 and not remux:
             raise ValueError("That limit is too small for this duration. Choose a higher limit or a shorter clip.")
-        if compatible and source.stat().st_size<=budget:
+        needed = min(budget, source_size + 1024**2) if remux else budget
+        if shutil.disk_usage(destination).free < needed + 8*1024**2:
+            raise OSError("Not enough free space in the selected output folder.")
+        if remux:
             state("Remuxing the already compatible clip…")
             code, msg=run(["ffmpeg","-v","error","-nostdin","-protocol_whitelist","file",
-                    "-i",str(source),"-map",f"0:{v['index']}","-map",f"0:{a['index']}" if a else "0:a:0?",
+                    "-format_whitelist",FORMATS,"-i",str(source),"-map",f"0:{v['index']}","-map",f"0:{a['index']}" if a else "0:a:0?",
                     "-map_metadata","-1","-map_chapters","-1","-c","copy","-movflags","+faststart",str(output)],timeout=1800)
             if code:
                 raise ValueError("Could not make a playable MP4 copy.")
         if not output.exists() or output.stat().st_size>budget:
             output.unlink(missing_ok=True)
+            if remux and shutil.disk_usage(destination).free < budget + 8*1024**2:
+                raise OSError("Not enough free space to re-encode in the selected output folder.")
             if video_rate<30_000:
                 raise ValueError("Choose a slightly higher limit for this clip.")
             width,height=(1280,720) if video_rate>=1_500_000 else (960,540) if video_rate>=550_000 else (640,360) if video_rate>=180_000 else (424,240)
             vf=f"scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
             common=["ffmpeg","-v","error","-nostdin",
-                    "-protocol_whitelist","file","-i",str(source),"-map",f"0:{v['index']}",
+                    "-protocol_whitelist","file","-format_whitelist",FORMATS,"-i",str(source),"-map",f"0:{v['index']}",
                     "-map_metadata","-1","-map_chapters","-1","-vf",vf,
                     "-c:v","libx264","-preset","fast","-threads:v","4","-pix_fmt","yuv420p"]
             for attempt in range(3):
