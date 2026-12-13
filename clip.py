@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Dolphin's single-file entry point for the local Discord clip encoder."""
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -10,8 +11,9 @@ from encoder import encode
 
 def downloads():
     try:
-        value = subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], text=True, timeout=5).strip()
-        candidate = Path(value)
+        raw = subprocess.check_output(["xdg-user-dir", "DOWNLOAD"], timeout=5)
+        # Strip only the helper's line terminator, not bytes in the path itself.
+        candidate = Path(os.fsdecode(raw[:-1] if raw.endswith(b"\n") else raw))
         if (candidate.is_absolute() and candidate.resolve() != Path.home().resolve()
                 and (not candidate.exists() or candidate.is_dir())):
             return candidate
