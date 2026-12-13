@@ -1,0 +1,119 @@
+import errno, json, math, os, shutil, stat, tempfile
+from pathlib import Path
+
+def media_info(path, run):
+    code, raw=run(["ffprobe","-v","error","-show_streams","-show_format",
+                  "-of","json","-protocol_whitelist","file",str(path)],timeout=30)
+    if code:
+        raise ValueError("This file could not be opened as a local video.")
+    try:
+        info=json.loads(raw)
+        video=next(s for s in info["streams"] if s["codec_type"]=="video" and not s.get("disposition",{}).get("attached_pic"))
+        audio=next((s for s in info["streams"] if s["codec_type"]=="audio"),None)
+        duration=float(video.get("duration") or info["format"]["duration"])
+        assert duration>0 and math.isfinite(duration) and duration<=12*3600
+        return video,audio,duration
+    except (ValueError,TypeError,KeyError,StopIteration,AssertionError) as err:
+        raise ValueError("The clip has no supported video stream or duration.") from err
+
+
+def keep_original(source, result, destination, stop):
+    stem=source.stem[:66].rstrip() or "Clip"
+    for i in range(1,1000):
+        name=f"{stem} - Discord"+(f" ({i})" if i>1 else "")+".mp4"
+        candidate=destination/name
+        stop()
+        try:
+            os.link(result,candidate,follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError as err:
+            if err.errno not in (errno.EXDEV,errno.EPERM,errno.EOPNOTSUPP,errno.ENOSYS):
+                raise
+            try:
+                fd=os.open(candidate,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(fd,"wb") as out, result.open("rb") as inp:
+                    while block:=inp.read(1024**2):
+                        stop()
+                        out.write(block)
+                    out.flush()
+                    os.fsync(out.fileno())
+            except BaseException:
+                candidate.unlink(missing_ok=True)
+                raise
+        return candidate
+    raise OSError("Too many existing Discord copies; choose a different output folder.")
+
+
+def encode(source, limit_mb, destination, run, state, stop):
+    if not (1 <= limit_mb <= 1000):
+        raise ValueError("Choose a size limit between 1 and 1000 MB.")
+    source=source.resolve(strict=True)
+    if not stat.S_ISREG(source.stat().st_mode):
+        raise ValueError("Choose a regular local video file.")
+    destination=destination.resolve(strict=True)
+    if not destination.is_dir():
+        raise ValueError("The selected output folder isn’t available.")
+    budget=limit_mb*1_000_000
+    v,a,seconds=media_info(source,run)
+    if shutil.disk_usage(destination).free < budget + 8*1024**2:
+        raise OSError("Not enough free space in the selected output folder.")
+    state("Preparing Discord copy…")
+    with tempfile.TemporaryDirectory(prefix=".discord-clip-",dir=destination) as folder:
+        work=Path(folder)
+        output=work/"copy.mp4"
+        total=max(0,int((budget*.94-32*1024)*8/seconds))
+        audio_rate=0 if a is None else 96000 if total>=450000 else 64000 if total>=180000 else 32000
+        video_rate=min(max(0,total-audio_rate),8_000_000)
+        compatible=(source.suffix.lower()==".mp4" and v.get("codec_name")=="h264" and
+                    v.get("pix_fmt")=="yuv420p" and (a is None or a.get("codec_name")=="aac"))
+        if video_rate<30_000 and not (compatible and source.stat().st_size<=budget):
+            raise ValueError("That limit is too small for this duration. Choose a higher limit or a shorter clip.")
+        if compatible and source.stat().st_size<=budget:
+            state("Remuxing the already compatible clip…")
+            code, msg=run(["ffmpeg","-v","error","-nostdin","-protocol_whitelist","file",
+                    "-i",str(source),"-map",f"0:{v['index']}","-map",f"0:{a['index']}" if a else "0:a:0?",
+                    "-map_metadata","-1","-map_chapters","-1","-c","copy","-movflags","+faststart",str(output)],timeout=1800)
+            if code:
+                raise ValueError("Could not make a playable MP4 copy.")
+        if not output.exists() or output.stat().st_size>budget:
+            output.unlink(missing_ok=True)
+            if video_rate<30_000:
+                raise ValueError("Choose a slightly higher limit for this clip.")
+            width,height=(1280,720) if video_rate>=1_500_000 else (960,540) if video_rate>=550_000 else (640,360) if video_rate>=180_000 else (424,240)
+            vf=f"scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            common=["ffmpeg","-v","error","-nostdin",
+                    "-protocol_whitelist","file","-i",str(source),"-map",f"0:{v['index']}",
+                    "-map_metadata","-1","-map_chapters","-1","-vf",vf,
+                    "-c:v","libx264","-preset","fast","-threads:v","4","-pix_fmt","yuv420p"]
+            for attempt in range(3):
+                stop()
+                rate=max(24000,int(video_rate*(.78**attempt)))
+                args=common+["-b:v",str(rate),"-passlogfile",str(work/f"x264-{attempt}")]
+                state("Sizing video (pass 1 of 2)…")
+                code, msg=run(args+["-pass","1","-an","-f","null","/dev/null"],timeout=7200)
+                if code:
+                    raise ValueError("Video sizing failed; the original hasn’t been changed.")
+                state("Making MP4 copy (pass 2 of 2)…")
+                sounds=["-an"] if a is None else ["-map",f"0:{a['index']}","-c:a","aac","-b:a",str(audio_rate),"-ac","2"]
+                code,msg=run(args+["-pass","2",*sounds,"-movflags","+faststart",str(output)],timeout=7200)
+                if code or not output.is_file():
+                    raise ValueError("Could not encode a playable MP4 copy.")
+                if output.stat().st_size<=budget:
+                    break
+                output.unlink()
+            if not output.exists():
+                raise ValueError("A playable copy did not fit. Try a higher limit or a shorter clip.")
+        out_v,out_a,out_seconds=media_info(output,run)
+        if (out_v.get("codec_name")!="h264" or (a is not None and
+             (out_a is None or out_a.get("codec_name")!="aac")) or
+             abs(out_seconds-seconds)>max(.7,seconds*.035) or output.stat().st_size>budget):
+            raise ValueError("The copy didn’t pass format, duration, or size verification.")
+        path=keep_original(source,output,destination,stop)
+        size=path.stat().st_size
+    return path,size
+
+

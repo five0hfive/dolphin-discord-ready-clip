@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Install/uninstall the user-local Dolphin service menu."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import sys
+
+mode=argparse.ArgumentParser(description=__doc__)
+mode.add_argument("action", choices=["install", "uninstall"])
+action=mode.parse_args().action
+data=Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share").absolute()
+app=data/"dolphin-discord-ready-clip"
+menu=data/"kio/servicemenus/discord-ready-clip.desktop"
+src=Path(__file__).resolve().parent
+
+def esc(p):
+    s=str(p)
+    if any(c in s for c in '\n\r'):
+        raise ValueError("Install path must not contain a line break.")
+    s=s.replace('%','%%').replace('\\','\\\\')
+    for ch in ('"', '`', '$'):
+        s=s.replace(ch,'\\'+ch)
+    return '"'+s.replace('\\','\\\\')+'"'
+
+if action=="install":
+    app.mkdir(parents=True,exist_ok=True)
+    menu.parent.mkdir(parents=True,exist_ok=True)
+    for name in ("clip.py","encoder.py"):
+        shutil.copyfile(src/name,app/name)
+    menu.write_text("""[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=video/*;
+Actions=makeDiscordClip;
+X-KDE-Protocol=file
+X-KDE-RequiredNumberOfUrls=1
+X-KDE-Priority=TopLevel
+
+[Desktop Action makeDiscordClip]
+Name=Make Discord-Ready Clip
+Icon=video-x-generic
+Exec="""+esc(sys.executable)+" "+esc(app/"clip.py")+" %f\n")
+    menu.chmod(0o755)
+    print("Installed. Reopen Dolphin, then right-click a local video.")
+else:
+    menu.unlink(missing_ok=True)
+    for name in ("clip.py","encoder.py"):
+        (app/name).unlink(missing_ok=True)
+    cache=app/"__pycache__"
+    if cache.is_dir():
+        for pattern in ("clip.*.pyc","encoder.*.pyc"):
+            for p in cache.glob(pattern): p.unlink()
+        try: cache.rmdir()
+        except OSError: pass
+    if app.is_dir():
+        try: app.rmdir()
+        except OSError: pass
+    print("Uninstalled. Existing video copies were not changed.")
