@@ -112,7 +112,9 @@ def encode(source, limit_mb, destination, run, state, stop):
             if video_rate<30_000:
                 raise ValueError("Choose a slightly higher limit for this clip.")
             width,height=(1280,720) if video_rate>=1_500_000 else (960,540) if video_rate>=550_000 else (640,360) if video_rate>=180_000 else (424,240)
-            vf=f"scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            ratio = f"min(1,min({width}/iw,{height}/ih))"
+            # Even dimensions are required for yuv420p; never round a thin axis to zero.
+            vf = f"scale=w='max(2,trunc(iw*{ratio}/2)*2)':h='max(2,trunc(ih*{ratio}/2)*2)'"
             if min(v.get("width", 2), v.get("height", 2)) == 1:
                 vf = "format=yuv444p,pad=w=max(iw\\,2):h=max(ih\\,2)," + vf
             common=["ffmpeg","-v","error","-nostdin",
