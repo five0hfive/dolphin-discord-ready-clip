@@ -113,6 +113,8 @@ def encode(source, limit_mb, destination, run, state, stop):
                 raise ValueError("Choose a slightly higher limit for this clip.")
             width,height=(1280,720) if video_rate>=1_500_000 else (960,540) if video_rate>=550_000 else (640,360) if video_rate>=180_000 else (424,240)
             vf=f"scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            if min(v.get("width", 2), v.get("height", 2)) == 1:
+                vf = "format=yuv444p,pad=w=max(iw\\,2):h=max(ih\\,2)," + vf
             common=["ffmpeg","-v","error","-nostdin",
                     "-protocol_whitelist","file","-format_whitelist",FORMATS,"-i",str(source),"-map",f"0:{v['index']}",
                     "-map_metadata","-1","-map_chapters","-1","-vf",vf,
