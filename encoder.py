@@ -3,6 +3,56 @@ from pathlib import Path
 
 FORMATS = "mov,matroska,webm,avi,mpeg,mpegts,flv,ogg,asf,rm,dv,mxf,gxf,nut,wtv"
 
+def finite_number(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def matroska_end(stream):
+    # FFmpeg's Matroska/WebM DURATION tag describes the stream end timestamp.
+    try:
+        hours, minutes, seconds = stream.get("tags", {}).get("DURATION", "").split(":")
+        h, m, sec = int(hours), int(minutes), float(seconds)
+        if h >= 0 and 0 <= m < 60 and 0 <= sec < 60:
+            return h * 3600 + m * 60 + sec
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def media_span(video, audio, fmt):
+    """Duration of the selected tracks, including any relative start offset."""
+    origin = finite_number(fmt.get("start_time"))
+    if origin is None:
+        origin = 0.0
+    container_duration = finite_number(fmt.get("duration"))
+    is_matroska = "matroska" in fmt.get("format_name", "").split(",")
+    starts, ends = [], []
+    for stream in (video, audio):
+        if stream is None:
+            continue
+        start = finite_number(stream.get("start_time"))
+        if start is None:
+            start = origin
+        duration = finite_number(stream.get("duration"))
+        if duration is not None and duration > 0:
+            end = start + duration
+        else:
+            end = matroska_end(stream) if is_matroska else None
+            if end is None or end <= start:
+                if container_duration is None or container_duration <= 0:
+                    raise ValueError("Unsupported duration")
+                end = origin + container_duration
+        if end <= start:
+            raise ValueError("Unsupported duration")
+        starts.append(start)
+        ends.append(end)
+    return max(ends) - min(starts)
+
+
 def media_info(path, run):
     code, raw=run(["ffprobe","-v","error","-show_streams","-show_format",
                   "-of","json","-protocol_whitelist","file","-format_whitelist",FORMATS,str(path)],timeout=30)
@@ -12,7 +62,7 @@ def media_info(path, run):
         info=json.loads(raw)
         video=next(s for s in info["streams"] if s["codec_type"]=="video" and not s.get("disposition",{}).get("attached_pic"))
         audio=next((s for s in info["streams"] if s["codec_type"]=="audio"),None)
-        duration=float(video.get("duration") or info["format"]["duration"])
+        duration=media_span(video,audio,info["format"])
         if not 0 < duration <= 12 * 3600 or not math.isfinite(duration):
             raise ValueError("Unsupported duration")
         return video,audio,duration
@@ -117,7 +167,7 @@ def encode(source, limit_mb, destination, run, state, stop):
             vf = f"scale=w='max(2,trunc(iw*{ratio}/2)*2)':h='max(2,trunc(ih*{ratio}/2)*2)'"
             if min(v.get("width", 2), v.get("height", 2)) == 1:
                 vf = "format=yuv444p,pad=w=max(iw\\,2):h=max(ih\\,2)," + vf
-            common=["ffmpeg","-v","error","-nostdin",
+            common=["ffmpeg","-v","error","-xerror","-nostdin",
                     "-protocol_whitelist","file","-format_whitelist",FORMATS,"-i",str(source),"-map",f"0:{v['index']}",
                     "-map_metadata","-1","-map_chapters","-1","-vf",vf,
                     "-c:v","libx264","-preset","fast","-threads:v","4","-pix_fmt","yuv420p"]
@@ -144,6 +194,14 @@ def encode(source, limit_mb, destination, run, state, stop):
              (out_a is None or out_a.get("codec_name")!="aac")) or
              abs(out_seconds-seconds)>max(.7,seconds*.035) or output.stat().st_size>budget):
             raise ValueError("The copy didn’t pass format, duration, or size verification.")
+        state("Verifying video and audio playback…")
+        stop()
+        code, _ = run(["ffmpeg", "-v", "error", "-xerror", "-nostdin",
+                       "-protocol_whitelist", "file", "-format_whitelist", FORMATS,
+                       "-i", str(output), "-map", "0:v:0", "-map", "0:a:0?",
+                       "-f", "null", "-"], timeout=7200)
+        if code:
+            raise ValueError("The copy contains undecodable media. The original wasn’t changed.")
         path=keep_original(source,output,destination,stop)
         size=path.stat().st_size
     return path,size
